@@ -555,8 +555,29 @@ def save_state(state: dict) -> None:
 # --------------------------------------------------------------------------
 
 
+def decode_clipboard_text(raw: bytes) -> str | None:
+    """Decode clipboard bytes as text, or None when they are not text.
+
+    WSLg offers an IMAGE on the clipboard as 'text/plain;charset=utf-8',
+    with the raw bitmap as the payload. Decoded leniently that is half a
+    megabyte of mojibake, and pushing it replaces the image on the
+    Windows clipboard with garbage - destroying the very thing the user
+    copied.
+
+    So a payload is only accepted when it really is text: it decodes as
+    UTF-8 and carries no NUL byte. Everything else is not text, and not
+    text is never pushed.
+    """
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def read_wayland() -> str | None:
-    """The Wayland clipboard. None means 'empty or unavailable'.
+    """The Wayland clipboard. None means 'empty, not text, or unavailable'.
 
     The mime type matters: WSLg offers 'text/plain;charset=utf-8' (and
     sometimes plain 'text/plain'), so the type is probed rather than
@@ -572,7 +593,12 @@ def read_wayland() -> str | None:
             continue
         if proc.returncode != 0:
             continue
-        return proc.stdout.decode("utf-8", "replace")
+        text = decode_clipboard_text(proc.stdout)
+        if text is None:
+            # Not text - an image, most likely. Keep looking for a text
+            # representation, but never push this.
+            continue
+        return text
     return None
 
 
@@ -589,7 +615,7 @@ def read_x11() -> str | None:
     proc = _run(["xclip", "-selection", "clipboard", "-o"])
     if proc is None or proc.returncode != 0:
         return None
-    return proc.stdout.decode("utf-8", "replace")
+    return decode_clipboard_text(proc.stdout)
 
 
 class WindowsBridge:
@@ -1151,6 +1177,22 @@ def selftest() -> int:
         blob = base64.b64encode(text.encode("utf-8"))
         back = base64.b64decode(blob).decode("utf-8")
         check(f"{name} survives base64", back == text)
+
+    print("\nclipboard text detection (binary must never be pushed)")
+    for name, raw, want in (
+        ("plain text", b"hello world", "hello world"),
+        ("empty", b"", ""),
+        ("unicode", "żółć ąę 中文 │".encode(), "żółć ąę 中文 │"),
+        ("multiline", b"line1\nline2", "line1\nline2"),
+        # WSLg offers an image on the clipboard as text/plain;charset=utf-8
+        # with the raw bitmap as the bytes. Pushing that would replace the
+        # image on the Windows clipboard with garbage.
+        ("a BMP header", b"BM" + b"\x00" * 100, None),
+        ("a PNG header", b"\x89PNG\r\n\x1a\n", None),
+        ("invalid UTF-8", b"\xff\xfe\xfd", None),
+        ("NUL in the middle", b"text\x00more", None),
+    ):
+        check(f"{name} -> {want!r}", decode_clipboard_text(raw) == want)
 
     print("\nwindows push")
     probe = f"clipmirror-selftest-{int(time.time())}\nsecond line — żółć │"

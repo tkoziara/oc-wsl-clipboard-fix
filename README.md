@@ -259,6 +259,22 @@ em dashes, Polish diacritics, CJK and box-drawing characters.
 4. The clipboard is only **read** when it actually changed.
 5. A copy made on the Windows side is never clobbered.
 6. The raw clipboard content is never written to disk — only digests.
+7. **Binary content is never pushed.** WSLg offers an image on the clipboard
+   as `text/plain;charset=utf-8`, with the raw bitmap as the bytes. Decoded
+   leniently that is half a megabyte of mojibake, and pushing it replaces the
+   image on the Windows clipboard with garbage. A payload is accepted only if
+   it decodes as UTF-8 and carries no NUL byte — so copying a screenshot in
+   Windows leaves it intact.
+
+### An image on the clipboard
+
+The daemon mirrors **text**. An image that is copied on the Windows side
+travels into the Linux clipboard through WSLg as raw bytes; the daemon
+recognises that as "not text" and leaves the Windows clipboard alone.
+
+Getting an image *into* opencode is a different job, and has its own tool:
+[`paste-image`](https://github.com/tkoziara/oc-wsl-tools) — see
+[oc-wsl-tools](https://github.com/tkoziara/oc-wsl-tools).
 
 ## Development
 
