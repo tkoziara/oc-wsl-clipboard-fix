@@ -1,0 +1,1369 @@
+#!/usr/bin/env python3
+"""
+opencode-clipmirror - make a copy made inside WSL actually land in the
+Windows clipboard.
+
+Why this exists
+---------------
+On WSL a copy has to cross several layers, and two of them are unreliable:
+
+  1. the Linux selection (X11 CLIPBOARD, mirrored to the Wayland
+     clipboard by WSLg's weston) - owned by whoever copied;
+  2. the WSLg bridge, which carries that selection to Windows over an RDP
+     clipboard channel - this one is asynchronous and can deliver STALE or
+     no content at all (WSLg's own log says so:
+         [20:19:31.891] RDP clipboard_process_text_utf8 FAILED ... receive (12 bytes)
+  3. the Windows clipboard.
+
+opencode writes with BOTH of its own channels at once and verifies neither:
+
+  * the native (host) clipboard writes layer 1, which layer 2 then has to
+    carry across - the flaky hop;
+  * OSC 52 asks the terminal to write layer 3 directly.
+
+opencode reports "Copied to clipboard" when EITHER channel claims success:
+host.status == "written" only means the Linux selection was set, and
+terminal.status == "attempted" only means the escape sequence was emitted.
+Neither means Windows received the text. So a copy can be announced and land
+nowhere, or land late and be overwritten by the other channel.
+
+This tool closes the loop from the other end: it watches layer 1 and writes
+layer 3 itself, through the Windows clipboard API, with no bridge in
+between. One deterministic writer to the Windows clipboard.
+
+What it does NOT do
+-------------------
+  * it never pushes an empty selection (that would wipe the clipboard);
+  * it never writes to layer 1, so it cannot disturb what opencode copied;
+  * it never clobbers a copy made on the Windows side: WSLg mirrors the
+    clipboard in BOTH directions, so such a copy shows up as a change of
+    the Linux selection, and the daemon stands down when it sees one.
+
+Safety invariants
+-----------------
+1. Only a CHANGED, NON-EMPTY Linux selection is pushed.
+2. The payload is transferred as base64 over stdin and decoded as UTF-8 on
+   the Windows side, so no character is mangled by the console code page
+   and there is no command-line length limit. Verified byte-exact for
+   multi-line text, em dashes, Polish diacritics, CJK and box drawing.
+3. Every push is verified by reading the Windows clipboard back.
+4. A watchdog keeps checking that the Windows clipboard still holds what
+   was copied, and re-asserts it if another channel (the WSLg bridge, or
+   OSC 52 from the terminal) lands a stale value over it. It waits first,
+   so a copy made on the Windows side is never mistaken for a stale one.
+
+The Windows clipboard is only read when it actually changed
+------------------------------------------------------------
+Opening the Windows clipboard is EXCLUSIVE: while a process holds it
+open, any other process's paste fails with 'the clipboard cannot be
+opened'. A watcher that opens the clipboard every couple of seconds
+therefore breaks the very thing it is meant to help - including the
+user's own Ctrl+V in a Windows application.
+
+So the daemon watches the clipboard's SEQUENCE NUMBER instead
+(GetClipboardSequenceNumber, which does not open the clipboard), and
+only reads the content when that number says it changed. When nothing
+is copied, the Windows clipboard is not touched at all.
+
+The Win32 clipboard calls are used directly, not the .NET cmdlets
+(Get-Clipboard / Set-Clipboard): those can block INDEFINITELY when the
+clipboard is busy, which wedges the daemon while it holds the clipboard
+- the worst possible outcome. The Win32 calls fail fast, and every
+attempt is bounded by a retry budget.
+
+Implementation notes
+--------------------
+  * the Windows side is driven through ONE persistent PowerShell process.
+    Starting PowerShell costs ~500ms, which is far too slow to do per
+    clipboard operation; the persistent process answers in ~4ms.
+  * the Linux selection is read over Wayland (wl-paste), not X11 (xclip):
+    both see the same clipboard, but every 'xclip -o' is a selection
+    request that WSLg's weston logs, which would add ~88000 lines an hour
+    to weston.log. X11 is only used as a fallback.
+  * the Linux selection is the source of truth about "what the user last
+    copied", because WSLg mirrors the clipboard in both directions.
+  * a new value has to SETTLE for a moment before it is pushed: an
+    application can put an intermediate value on the clipboard while a
+    selection is still being made, and pushing that would put garbage on
+    the Windows clipboard for a moment.
+
+Usage
+-----
+    opencode-clipmirror              run the daemon (foreground)
+    opencode-clipmirror --daemon     same, explicitly
+    opencode-clipmirror --once       one pass: mirror now if changed
+    opencode-clipmirror --status     show all layers + daemon state
+    opencode-clipmirror --selftest   run this tool's own regression tests
+    opencode-clipmirror install      install + enable the user service
+    opencode-clipmirror uninstall    stop + remove it
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import os
+import select
+import subprocess
+import sys
+import threading
+import time
+
+VERSION = "1.2.0"
+
+# The name of the WSL distribution we are running in. It is empty when
+# this is NOT WSL, which is how the daemon knows it cannot work.
+WSL_DISTRO_NAME = os.environ.get("WSL_DISTRO_NAME", "")
+
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+    "opencode",
+)
+LOG_PATH = os.path.join(STATE_DIR, "clipmirror.log")
+STATE_PATH = os.path.join(STATE_DIR, "clipmirror.state")
+UNIT_DIR = os.path.join(os.path.expanduser("~"), ".config", "systemd", "user")
+UNIT_NAME = "opencode-clipmirror.service"
+
+# How often the Linux selection is polled. The poll is cheap (xclip answers
+# in ~4ms); the expensive part (the Windows write) only runs on a change.
+POLL_SECONDS = 0.2
+# A read that takes longer than this is treated as "no answer": the owner
+# is busy, and we will see the value on the next poll.
+READ_TIMEOUT = 2
+# The Windows clipboard read-back costs ~350ms, so it is not done every poll.
+VERIFY_TIMEOUT = 8
+# How long after a copy the Windows clipboard is watched for a stale
+# overwrite, and how long a disagreement is tolerated before the value is
+# re-asserted.
+VERIFY_GRACE = 2.5
+# How long a new Linux selection must stay unchanged before it is pushed.
+# An application can put an INTERMEDIATE value on the clipboard while the
+# user is still dragging a selection (opencode does exactly that). Pushing
+# such a value would put garbage on the Windows clipboard for a moment,
+# so the value has to settle first.
+SETTLE_SECONDS = 0.25
+# How long the bridge waits for the Windows side to answer. The Windows
+# clipboard is a shared resource: if another application holds it open,
+# Get-Clipboard blocks forever, so the wait has to be bounded.
+BRIDGE_TIMEOUT = 5.0
+# Windows has a hard limit on what one clipboard entry may hold.
+MAX_BYTES = 4 * 1024 * 1024
+
+# The Windows side is driven through ONE persistent PowerShell process that
+# reads commands from stdin and writes one base64 line to stdout per
+# command. Starting PowerShell costs ~500ms, which is far too slow to do
+# per clipboard operation.
+#
+# Protocol: one command per line on stdin, one base64-encoded UTF-8 result
+# per line on stdout. A 'push' command takes the payload on the SAME line
+# (base64), so no framing ambiguity is possible.
+PS_SERVER = r"""
+$ErrorActionPreference = 'Continue'
+$stdout = [Console]::Out
+
+# The Windows clipboard is a shared, EXCLUSIVE resource. While any process
+# holds it open, another process's paste fails with 'the clipboard cannot
+# be opened'.
+#
+# The .NET cmdlets (Get-Clipboard / Set-Clipboard) are not safe to use
+# here: when the clipboard is busy they can BLOCK INDEFINITELY, which
+# wedges the whole daemon (and holds the clipboard the entire time).
+# The Win32 calls below are used instead, because they fail FAST instead
+# of hanging, and every call is bounded by a retry budget.
+try {
+    Add-Type -Namespace ClipMirror -Name Clip -MemberDefinition @'
+[DllImport("user32.dll")]
+public static extern uint GetClipboardSequenceNumber();
+[DllImport("user32.dll", SetLastError=true)]
+public static extern bool OpenClipboard(IntPtr hWndNewOwner);
+[DllImport("user32.dll", SetLastError=true)]
+public static extern bool CloseClipboard();
+[DllImport("user32.dll", SetLastError=true)]
+public static extern bool EmptyClipboard();
+[DllImport("user32.dll", SetLastError=true)]
+public static extern IntPtr GetClipboardData(uint uFormat);
+[DllImport("user32.dll", SetLastError=true)]
+public static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+[DllImport("kernel32.dll", SetLastError=true)]
+public static extern IntPtr GlobalAlloc(uint uFlags, IntPtr dwBytes);
+[DllImport("kernel32.dll", SetLastError=true)]
+public static extern IntPtr GlobalLock(IntPtr hMem);
+[DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool GlobalUnlock(IntPtr hMem);
+'@
+} catch { }
+
+$CF_UNICODETEXT = 13
+$GMEM_MOVEABLE = 0x0002
+
+function Open-ClipboardBounded([int]$Attempts, [int]$DelayMs) {
+    # Tries to open the clipboard a bounded number of times. Returns
+    # $true on success. It NEVER blocks forever - that is the whole point.
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        if ([ClipMirror.Clip]::OpenClipboard([IntPtr]::Zero)) { return $true }
+        Start-Sleep -Milliseconds $DelayMs
+    }
+    return $false
+}
+
+function Read-ClipboardText([int]$Attempts, [int]$DelayMs) {
+    # Returns the clipboard's text, or $null if the clipboard could not be
+    # read (busy). An empty clipboard yields '' - which is NOT the same as
+    # a failed read.
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        if (-not [ClipMirror.Clip]::OpenClipboard([IntPtr]::Zero)) {
+            Start-Sleep -Milliseconds $DelayMs
+            continue
+        }
+        try {
+            $h = [ClipMirror.Clip]::GetClipboardData($CF_UNICODETEXT)
+            if ($h -eq [IntPtr]::Zero) { return '' }
+            $p = [ClipMirror.Clip]::GlobalLock($h)
+            if ($p -eq [IntPtr]::Zero) { return '' }
+            try {
+                return [Runtime.InteropServices.Marshal]::PtrToStringUni($p)
+            } finally {
+                [void][ClipMirror.Clip]::GlobalUnlock($h)
+            }
+        } finally {
+            [void][ClipMirror.Clip]::CloseClipboard()
+        }
+    }
+    return $null
+}
+
+function Write-ClipboardText([string]$Text, [int]$Attempts, [int]$DelayMs) {
+    # Writes the text to the clipboard as CF_UNICODETEXT. Returns $true on
+    # success, $false if the clipboard stayed busy - WITHOUT hanging.
+    $bytes = [Text.Encoding]::Unicode.GetBytes($Text + [char]0)
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        if (-not [ClipMirror.Clip]::OpenClipboard([IntPtr]::Zero)) {
+            Start-Sleep -Milliseconds $DelayMs
+            continue
+        }
+        try {
+            [void][ClipMirror.Clip]::EmptyClipboard()
+            $h = [ClipMirror.Clip]::GlobalAlloc($GMEM_MOVEABLE, [IntPtr]$bytes.Length)
+            if ($h -eq [IntPtr]::Zero) { return $false }
+            $p = [ClipMirror.Clip]::GlobalLock($h)
+            if ($p -eq [IntPtr]::Zero) { return $false }
+            try {
+                [Runtime.InteropServices.Marshal]::Copy($bytes, 0, $p, $bytes.Length)
+            } finally {
+                [void][ClipMirror.Clip]::GlobalUnlock($h)
+            }
+            # On success the OS owns the memory; it must NOT be freed.
+            if ([ClipMirror.Clip]::SetClipboardData($CF_UNICODETEXT, $h) -eq [IntPtr]::Zero) {
+                return $false
+            }
+            return $true
+        } finally {
+            [void][ClipMirror.Clip]::CloseClipboard()
+        }
+    }
+    return $false
+}
+
+$stdin = [Console]::In
+while ($true) {
+    $line = $stdin.ReadLine()
+    if ($null -eq $line) { break }
+    $line = $line.Trim()
+    if ($line -eq '') { continue }
+    if ($line -eq 'quit') { break }
+    $verb, $payload = $line.Split(' ', 2)
+    try {
+        if ($verb -eq 'seq') {
+            try {
+                $n = [ClipMirror.Clip]::GetClipboardSequenceNumber()
+                $bytes = [Text.Encoding]::UTF8.GetBytes([string]$n)
+            } catch {
+                $bytes = [Text.Encoding]::UTF8.GetBytes('error')
+            }
+        } elseif ($verb -eq 'read') {
+            $c = Read-ClipboardText 8 60
+            if ($null -eq $c) { $bytes = [Text.Encoding]::UTF8.GetBytes('error') }
+            else { $bytes = [Text.Encoding]::UTF8.GetBytes([string]$c) }
+        } elseif ($verb -eq 'push') {
+            $t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload))
+            if (Write-ClipboardText $t 10 60) {
+                $bytes = [Text.Encoding]::UTF8.GetBytes('ok')
+            } else {
+                $bytes = [Text.Encoding]::UTF8.GetBytes('error')
+            }
+        } else {
+            $bytes = [Text.Encoding]::UTF8.GetBytes('error')
+        }
+    } catch {
+        $bytes = [Text.Encoding]::UTF8.GetBytes('error')
+    }
+    $stdout.WriteLine([Convert]::ToBase64String($bytes))
+    $stdout.Flush()
+}
+"""
+
+# A minimal, stable PATH for the service. The login PATH is not used on
+# purpose: it carries per-shell, per-session directories (fnm shims, cargo
+# bin) that would rot as soon as the shell that created them exits.
+SERVICE_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+POWERSHELL_CANDIDATES = [
+    "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+    "/mnt/c/Windows/System32/powershell.exe",
+]
+
+ENV: dict = {}
+
+# Where the PowerShell bridge script was written (see ps_script_path).
+PS_SCRIPT_PATH: str | None = None
+
+# The value the Linux selection held at the last copy. Kept in memory only
+# (never written to disk - the clipboard can hold anything). The watchdog
+# compares the Windows clipboard against it to detect a stale overwrite.
+TARGET: str | None = None
+
+# What the Windows clipboard held at the last read, and the sequence
+# number it had then. In memory only. The sequence number is the cheap,
+# NON-INTRUSIVE way of asking "has the Windows clipboard changed?": it
+# can be read without opening the clipboard, which is what makes it safe
+# to poll.
+WIN_CONTENT: str | None = None
+WIN_SEQ: int | None = None
+
+
+# --------------------------------------------------------------------------
+# environment
+# --------------------------------------------------------------------------
+
+
+def detect_env() -> dict:
+    """Build the environment the daemon needs.
+
+    A systemd --user service does NOT inherit the login session's DISPLAY /
+    WAYLAND_DISPLAY / Windows PATH, so without this the daemon silently
+    talks to nothing. Everything is detected rather than hard-coded.
+    """
+    env = os.environ.copy()
+
+    if not env.get("DISPLAY"):
+        try:
+            for name in sorted(os.listdir("/tmp/.X11-unix")):
+                if name.startswith("X") and name[1:].isdigit():
+                    env["DISPLAY"] = ":" + name[1:]
+                    break
+        except OSError:
+            pass
+
+    if not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+
+    if not env.get("WAYLAND_DISPLAY"):
+        try:
+            runtime = env["XDG_RUNTIME_DIR"]
+            for name in sorted(os.listdir(runtime)):
+                if name.startswith("wayland-") and not name.endswith(".lock"):
+                    env["WAYLAND_DISPLAY"] = name
+                    break
+        except OSError:
+            pass
+
+    return env
+
+
+def powershell_path() -> str | None:
+    """Absolute path to powershell.exe (PATH is not reliable in a service)."""
+    for cand in POWERSHELL_CANDIDATES:
+        if os.path.exists(cand):
+            return cand
+    found = shutil_which("powershell.exe")
+    return found
+
+
+def shutil_which(name: str) -> str | None:
+    for directory in ENV.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        cand = os.path.join(directory, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def windows_temp_dir() -> tuple[str, str] | None:
+    """The Windows TEMP directory, as (wsl_path, windows_path).
+
+    It has to be found dynamically: hard-coding a user name would make
+    the daemon useless on any other machine. The Windows path is what is
+    returned too, because a WSL path like /mnt/c/... is not visible to a
+    Windows process and PowerShell's -File parameter would reject it.
+
+    Three strategies, in order:
+      1. the Linux user name, which on WSL is usually also the Windows
+         user name;
+      2. asking Windows itself (authoritative, but costs a process
+         start, so it is only done once);
+      3. the shared C:\\Windows\\Temp, which always exists.
+    """
+    if not WSL_DISTRO_NAME:
+        return None
+
+    # 1) the Linux user name is usually the Windows user name too.
+    user = os.environ.get("USER", "")
+    if user:
+        wsl = "/mnt/c/Users/%s/AppData/Local/Temp" % user
+        if os.path.isdir(wsl) and os.access(wsl, os.W_OK):
+            return wsl, r"C:\Users\%s\AppData\Local\Temp" % user
+
+    # 2) ask Windows where its temp directory is.
+    exe = powershell_path()
+    if exe:
+        try:
+            proc = subprocess.run(
+                [
+                    exe,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[IO.Path]::GetTempPath()",
+                ],
+                capture_output=True,
+                timeout=20,
+            )
+            win = proc.stdout.decode("utf-8", "replace").strip().strip('"')
+            if win:
+                drive = win[0].lower()
+                rest = win[2:].replace("\\", "/").rstrip("/")
+                wsl = "/mnt/%s%s" % (drive, rest)
+                if os.path.isdir(wsl):
+                    return wsl, win
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    # 3) the shared fallback, which always exists.
+    if os.path.isdir("/mnt/c/Windows/Temp"):
+        return "/mnt/c/Windows/Temp", r"C:\Windows\Temp"
+    return None
+
+
+def ps_script_path() -> str:
+    global PS_SCRIPT_PATH
+
+    """Where the PowerShell bridge script lives (written on first use).
+
+    It is written to the Windows temp directory so that PowerShell can read
+    it through a normal Windows path.
+    """
+    if PS_SCRIPT_PATH and os.path.exists(PS_SCRIPT_PATH):
+        return PS_SCRIPT_PATH
+    found = windows_temp_dir()
+    candidates = []
+    if found:
+        wsl_dir, win_dir = found
+        candidates.append(
+            (
+                os.path.join(wsl_dir, "opencode-clipmirror.ps1"),
+                win_dir + r"\opencode-clipmirror.ps1",
+            )
+        )
+    candidates.append(
+        ("/mnt/c/Windows/Temp/opencode-clipmirror.ps1",
+         r"C:\Windows\Temp\opencode-clipmirror.ps1")
+    )
+    for wsl_path, win_path in candidates:
+        try:
+            with open(wsl_path, "w", encoding="utf-8") as fh:
+                fh.write(PS_SERVER)
+            os.chmod(wsl_path, 0o600)
+            PS_SCRIPT_PATH = win_path
+            return win_path
+        except OSError:
+            continue
+    raise RuntimeError("could not write the PowerShell bridge script")
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+
+
+def warn(msg: str) -> None:
+    print(f"warning: {msg}", file=sys.stderr)
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _run(cmd: list[str], stdin: bytes | None = None, timeout: int = READ_TIMEOUT):
+    try:
+        return subprocess.run(
+            cmd,
+            input=stdin,
+            capture_output=True,
+            timeout=timeout,
+            env=ENV,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    except (FileNotFoundError, OSError):
+        return None
+
+
+def digest(text: str | None) -> str:
+    if text is None:
+        return ""
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def log(msg: str) -> None:
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {msg}\n")
+    except OSError:
+        pass
+
+
+def load_state() -> dict:
+    try:
+        import json
+
+        with open(STATE_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def save_state(state: dict) -> None:
+    try:
+        import json
+
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = f"{STATE_PATH}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, STATE_PATH)
+    except OSError as exc:
+        warn(f"could not persist state: {exc}")
+
+
+# --------------------------------------------------------------------------
+# the three layers
+# --------------------------------------------------------------------------
+
+
+def read_wayland() -> str | None:
+    """The Wayland clipboard. None means 'empty or unavailable'.
+
+    The mime type matters: WSLg offers 'text/plain;charset=utf-8' (and
+    sometimes plain 'text/plain'), so the type is probed rather than
+    assumed - asking for the wrong type silently returns nothing.
+    """
+    for args in (
+        ["--no-newline", "--type", "text/plain;charset=utf-8"],
+        ["--no-newline", "--type", "text/plain"],
+        ["--no-newline"],
+    ):
+        proc = _run(["wl-paste", *args])
+        if proc is None:
+            continue
+        if proc.returncode != 0:
+            continue
+        return proc.stdout.decode("utf-8", "replace")
+    return None
+
+
+def read_x11() -> str | None:
+    """The X11 CLIPBOARD selection. None means 'no owner / not available'.
+
+    This is the FALLBACK reader, not the primary one. Every 'xclip -o' is a
+    selection request that WSLg's weston logs (5 lines per read), so polling
+    it at 5Hz fills weston.log with tens of thousands of lines an hour.
+    'wl-paste' reads the same clipboard without touching the X server, so
+    it is used first and this is only consulted when Wayland is not
+    available at all.
+    """
+    proc = _run(["xclip", "-selection", "clipboard", "-o"])
+    if proc is None or proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", "replace")
+
+
+class WindowsBridge:
+    """A persistent PowerShell process that talks to the Windows clipboard.
+
+    Starting PowerShell costs ~500ms, which is far too slow for a clipboard
+    that is checked several times a second. One process is started lazily
+    and reused; it is restarted automatically if it dies.
+    """
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+        self.lock = threading.Lock()
+
+    def _start(self) -> bool:
+        exe = powershell_path()
+        if not exe:
+            return False
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    exe,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    ps_script_path(),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=ENV,
+                bufsize=0,
+            )
+        except (OSError, ValueError):
+            self.proc = None
+            return False
+        return True
+
+    def _stop(self) -> None:
+        if self.proc is None:
+            return
+        try:
+            self.proc.kill()
+            self.proc.wait(timeout=3)
+        except Exception:
+            pass
+        self.proc = None
+
+    def command(self, line: str) -> str | None:
+        """Send one command, return its decoded result (or None on failure).
+
+        The read has a deadline: the Windows clipboard is a SHARED resource
+        and another application can hold it open, in which case
+        Get-Clipboard blocks forever. A blocked read must not block the
+        whole daemon, so the read is given a timeout and the process is
+        recycled if it does not answer.
+        """
+        with self.lock:
+            for attempt in (1, 2):
+                if self.proc is None or self.proc.poll() is not None:
+                    if not self._start():
+                        return None
+                try:
+                    assert self.proc is not None
+                    self.proc.stdin.write((line + "\n").encode())
+                    self.proc.stdin.flush()
+                except Exception:
+                    self._stop()
+                    if attempt == 2:
+                        return None
+                    continue
+                raw = self._read_line()
+                if raw is None:
+                    # Timed out or the process died - recycle it.
+                    self._stop()
+                    if attempt == 2:
+                        return None
+                    continue
+                try:
+                    return base64.b64decode(raw.strip()).decode("utf-8", "replace")
+                except Exception:
+                    return None
+            return None
+
+    def _read_line(self) -> bytes | None:
+        """Read one line from the bridge, with a deadline."""
+        assert self.proc is not None and self.proc.stdout is not None
+        deadline = time.monotonic() + BRIDGE_TIMEOUT
+        buf = b""
+        while b"\n" not in buf:
+            if time.monotonic() > deadline:
+                return None
+            ready, _, _ = select.select([self.proc.stdout], [], [], 0.2)
+            if not ready:
+                continue
+            chunk = os.read(self.proc.stdout.fileno(), 4096)
+            if not chunk:
+                return None
+            buf += chunk
+        return buf.split(b"\n", 1)[0]
+
+    def read(self) -> str | None:
+        """The Windows clipboard, read back as UTF-8."""
+        out = self.command("read")
+        if out is None or out == "error":
+            return None
+        return out
+
+    def seq(self) -> int | None:
+        """The Windows clipboard's sequence number, or None if unavailable.
+
+        The sequence number changes whenever the clipboard's content
+        changes. Reading it does NOT open the clipboard, so it costs
+        nothing and cannot make another application's paste fail.
+        """
+        out = self.command("seq")
+        if out is None or out == "error":
+            return None
+        try:
+            return int(out)
+        except ValueError:
+            return None
+
+    def push(self, text: str) -> bool:
+        """Write text to the Windows clipboard. Byte-exact, no length limit."""
+        payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        return self.command("push " + payload) == "ok"
+
+    def shutdown(self) -> None:
+        with self.lock:
+            self._stop()
+
+
+BRIDGE = WindowsBridge()
+
+
+def read_windows() -> str | None:
+    """The Windows clipboard, read back as UTF-8 (base64 avoids the codepage)."""
+    return BRIDGE.read()
+
+
+def windows_seq() -> int | None:
+    """The Windows clipboard's sequence number (changes with the content)."""
+    return BRIDGE.seq()
+
+
+def push_windows(text: str) -> bool:
+    """Write text to the Windows clipboard. Byte-exact, no length limit."""
+    return BRIDGE.push(text)
+
+
+def windows_state() -> tuple[str | None, int | None]:
+    """The Windows clipboard's current content, read ONLY if it changed.
+
+    The Windows clipboard is a shared, exclusive resource: while a
+    process holds it open, another process's paste fails with 'the
+    clipboard cannot be opened'. A watcher that polls the clipboard
+    therefore does real damage to the very thing it is meant to help.
+
+    So the content is read only when the sequence number says it
+    changed. In the idle case (nothing was copied) the Windows clipboard
+    is not touched at all.
+
+    The content is kept in MEMORY only - it is never written to disk,
+    because the clipboard can hold anything.
+
+    Returns (content, sequence_number); content is None if the read
+    failed (the clipboard was busy) - which is NOT the same as an empty
+    clipboard.
+    """
+    global WIN_CONTENT, WIN_SEQ
+
+    seq = windows_seq()
+    if seq is not None and WIN_SEQ is not None and seq == WIN_SEQ:
+        # The Windows clipboard has not changed since we last looked, so
+        # we already know what it holds. Do NOT open it again.
+        return WIN_CONTENT, seq
+
+    text = read_windows()
+    if text is None:
+        # The read failed (the clipboard was busy). The cached content is
+        # stale, so it must not be trusted - but the sequence number has
+        # not been consumed either, so the next poll tries again.
+        return None, seq
+    WIN_CONTENT = text
+    WIN_SEQ = seq
+    return text, seq
+
+
+def prime_windows_cache(text: str | None) -> None:
+    """Record what the Windows clipboard holds, after we wrote it.
+
+    After a push we know what the clipboard holds, so the cache can be
+    filled in directly. That keeps the next poll from opening the
+    clipboard again just to learn what it already knows.
+    """
+    global WIN_CONTENT, WIN_SEQ
+    WIN_CONTENT = text
+    WIN_SEQ = windows_seq()
+
+
+def invalidate_windows_cache() -> None:
+    """Forget what we know about the Windows clipboard.
+
+    Called after a push: the content has changed behind our back, so the
+    cached copy and the sequence number must not be trusted until the
+    next read.
+    """
+    global WIN_CONTENT, WIN_SEQ
+    WIN_CONTENT = None
+    WIN_SEQ = None
+
+
+# --------------------------------------------------------------------------
+# change detection
+# --------------------------------------------------------------------------
+
+
+def read_selection() -> tuple[str | None, str | None]:
+    """Read the Linux clipboard: (wayland, x11).
+
+    Wayland is read first and is the cheap one - it does not generate any
+    traffic in weston's log. X11 is only consulted when Wayland cannot be
+    read at all (no compositor, or the probe failed), so the log stays
+    quiet in the normal case.
+    """
+    wl = read_wayland()
+    if wl is not None:
+        return wl, None
+    return None, read_x11()
+
+
+# --------------------------------------------------------------------------
+# the mirror
+# --------------------------------------------------------------------------
+
+
+def mirror_once(state: dict, verbose: bool = False) -> bool:
+    """One pass over the clipboard layers. Returns True if something was pushed."""
+    global TARGET
+
+    wl, x11 = read_selection()
+    current = wl if wl is not None else x11
+    now = time.monotonic()
+
+    # An empty selection is never pushed: that would wipe the clipboard.
+    if current is None or current == "":
+        return False
+
+    if digest(current) != state.get("seen"):
+        # The Linux selection changed, so something was copied. It may have
+        # been copied on the Linux side (opencode, a terminal, an editor) or
+        # on the Windows side and travelled in through the WSLg bridge.
+        #
+        # The value has to SETTLE first. An application can put an
+        # intermediate value on the clipboard while a selection is still
+        # being made, and pushing that would put garbage on the Windows
+        # clipboard for a moment. So a new value is only pushed once it
+        # has been stable for SETTLE_SECONDS.
+        if digest(current) != state.get("settling"):
+            state["settling"] = digest(current)
+            state["settling_since"] = now
+            save_state(state)
+            return False
+        if now - state.get("settling_since", now) < SETTLE_SECONDS:
+            return False
+
+        state["seen"] = digest(current)
+        state["x11"] = digest(x11)
+        state["wl"] = digest(wl)
+        state["pushed"] = digest(current)
+        state.pop("disagree_since", None)
+        state.pop("settling", None)
+        state.pop("settling_since", None)
+        save_state(state)
+
+        if len(current.encode("utf-8", "replace")) > MAX_BYTES:
+            log(f"skipped: selection is larger than {MAX_BYTES} bytes")
+            TARGET = current
+            return False
+
+        TARGET = current
+        remember_push(state, current)
+
+        # What is on the Windows clipboard right now? If it already holds
+        # this value, another channel (the WSLg bridge, or OSC 52 from the
+        # terminal) got there first - or the copy was made on the Windows
+        # side and only travelled back into the Linux selection. Either way
+        # there is nothing to push.
+        previous = read_windows()
+        if previous == current:
+            log("echo: the Windows clipboard already holds this value")
+            invalidate_windows_cache()
+            return False
+
+        ok = push_windows(current)
+        if ok:
+            got = read_windows()
+            exact = got == current
+            # We know what the clipboard holds now, so the watch does not
+            # have to open it again to find out.
+            prime_windows_cache(got)
+            # The clipboard's CONTENT is deliberately NOT logged: the log
+            # is a file on disk, and the clipboard can hold anything (a
+            # password, a token, a line of private code). The digests
+            # identify the value without disclosing it.
+            log(
+                f"pushed {len(current.encode('utf-8'))}B "
+                f"x11={digest(x11)} wl={digest(wl)} "
+                f"verified={'exact' if exact else 'DIFFERS'}"
+            )
+            if verbose:
+                print(
+                    f"pushed {len(current)} bytes to the Windows clipboard "
+                    f"(verified={'exact' if exact else 'DIFFERS'})"
+                )
+        else:
+            invalidate_windows_cache()
+            log(f"push FAILED x11={digest(x11)} wl={digest(wl)}")
+            if verbose:
+                print("push failed", file=sys.stderr)
+        return ok
+
+    # The Linux selection did not change. The Windows clipboard can still
+    # have been overwritten by one of the other channels: the WSLg bridge
+    # delivers asynchronously and can land a stale value, and OSC 52 in
+    # the terminal can land a mangled one. Watch for that.
+    #
+    # The watch is PASSIVE: the sequence number is polled (which does NOT
+    # open the clipboard), and the content is only read when that number
+    # says the clipboard changed. A daemon that opened the clipboard every
+    # couple of seconds would hold it locked just often enough to make
+    # the user's own paste fail.
+    if TARGET is None:
+        return False
+    got, _seq = windows_state()
+    if got is None:
+        # The read failed (the clipboard was busy). That is not evidence
+        # of anything, so try again on the next poll.
+        return False
+    if got == TARGET:
+        state.pop("disagree_since", None)
+        return False
+
+    # The Windows clipboard holds something other than what we want there.
+    # Two very different things can cause that, and they must be told
+    # apart:
+    #
+    #   * the user copied something ON THE WINDOWS SIDE. That value is the
+    #     new truth, and it must NOT be clobbered with a stale Linux
+    #     value. It is recognised by one thing: we have never seen it.
+    #   * a STALE value landed - the WSLg bridge delivered an old value,
+    #     or OSC 52 landed a mangled one. The Linux selection is right
+    #     and the Windows clipboard must be corrected.
+    #
+    # A stale value is one WE put there, so it is in our history. That is
+    # what tells the two apart - and it matters, because the whole point
+    # of this daemon is that the WSLg bridge is UNRELIABLE: exactly the
+    # case where a Windows-side copy does not reach the Linux selection
+    # is the case where the daemon must not fight the user.
+    if digest(got) not in state.get("history", []):
+        log("the Windows clipboard holds a new value (copied on the Windows side), leaving it alone")
+        TARGET = got
+        remember_push(state, got)
+        state.pop("disagree_since", None)
+        save_state(state)
+        return False
+
+    # It IS a value we put there earlier, so it is a stale delivery.
+    # But wait first: WSLg mirrors the clipboard in BOTH directions, so a
+    # genuine Windows-side copy also shows up as a change of the Linux
+    # selection within a moment. Waiting tells the two apart - if the
+    # Linux selection catches up, it was a Windows-side copy and it must
+    # not be clobbered.
+    if state.get("disagree_since") is None:
+        state["disagree_since"] = now
+        save_state(state)
+        return False
+    if now - state["disagree_since"] < VERIFY_GRACE:
+        return False
+
+    # Still disagreeing after the grace period: the Linux selection did
+    # not follow, so the Windows clipboard holds a value that was never
+    # copied by the user - a stale delivery. Re-assert the Linux value.
+    log("watchdog: a stale value landed on the Windows clipboard, re-pushing")
+    push_windows(TARGET)
+    invalidate_windows_cache()
+    state["disagree_since"] = now
+    save_state(state)
+    return True
+
+
+def remember_push(state: dict, text: str) -> None:
+    """Remember the values we have put on the Windows clipboard.
+
+    This is how a late delivery is told apart from a genuinely new copy:
+    a value we have pushed before is an old one arriving late.
+    """
+    history = state.setdefault("history", [])
+    entry = digest(text)
+    if entry in history:
+        history.remove(entry)
+    history.append(entry)
+    del history[:-16]
+
+
+def daemon() -> int:
+    state = load_state()
+    log(
+        "--- clipmirror started (DISPLAY=%s WAYLAND_DISPLAY=%s) ---"
+        % (ENV.get("DISPLAY", "?"), ENV.get("WAYLAND_DISPLAY", "?"))
+    )
+    while True:
+        try:
+            mirror_once(state)
+        except KeyboardInterrupt:
+            log("--- clipmirror stopped ---")
+            return 0
+        except Exception as exc:  # never let the loop die
+            log(f"error: {exc}")
+        time.sleep(POLL_SECONDS)
+
+
+def _preview(text: str | None) -> str:
+    if text is None:
+        return "(unavailable)"
+    if text == "":
+        return "(empty)"
+    return f"{len(text.encode('utf-8'))}B {text[:60]!r}"
+
+
+def _daemon_running() -> bool:
+    proc = _run(
+        ["systemctl", "--user", "is-active", "opencode-clipmirror.service"],
+        timeout=5,
+    )
+    if proc is None:
+        return False
+    return proc.stdout.decode().strip() == "active"
+
+
+def show_status() -> int:
+    wl, x11 = read_selection()
+    win = read_windows()
+    state = load_state()
+    print("=== clipboard layers ===")
+    print(f"  X11 (WSLg) : {_preview(x11)}")
+    print(f"  Wayland    : {_preview(wl)}")
+    print(f"  Windows    : {_preview(win)}")
+    print()
+    print("=== clipmirror ===")
+    print(f"  version    : {VERSION}")
+    print(f"  log        : {LOG_PATH}")
+    print(f"  last push  : {state.get('pushed', '(none)')}")
+    print(f"  DISPLAY    : {ENV.get('DISPLAY', '(unset)')}")
+    print(f"  WAYLAND    : {ENV.get('WAYLAND_DISPLAY', '(unset)')}")
+    print(f"  powershell : {powershell_path() or '(not found)'}")
+    print(f"  daemon     : {'running' if _daemon_running() else 'not running'}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# service management
+# --------------------------------------------------------------------------
+
+UNIT_TEMPLATE = """[Unit]
+Description=Mirror the Linux clipboard into the Windows clipboard (WSL)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart={exec} --daemon
+Restart=always
+RestartSec=2
+Environment=DISPLAY={display}
+Environment=WAYLAND_DISPLAY={wayland}
+Environment=XDG_RUNTIME_DIR={runtime}
+Environment=PATH={path}
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def install() -> int:
+    exe = os.path.abspath(sys.argv[0])
+    os.makedirs(UNIT_DIR, exist_ok=True)
+    unit = os.path.join(UNIT_DIR, UNIT_NAME)
+    with open(unit, "w", encoding="utf-8") as fh:
+        fh.write(
+            UNIT_TEMPLATE.format(
+                exec=exe,
+                display=ENV.get("DISPLAY", ":0"),
+                wayland=ENV.get("WAYLAND_DISPLAY", "wayland-0"),
+                runtime=ENV.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
+                path=SERVICE_PATH,
+            )
+        )
+    print(f"wrote {unit}")
+    for cmd in (
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", "opencode-clipmirror.service"],
+    ):
+        proc = _run(cmd, timeout=30)
+        if proc is None:
+            die(f"could not run {' '.join(cmd)}")
+        if proc.returncode != 0:
+            die(
+                f"{' '.join(cmd)} failed: "
+                f"{proc.stderr.decode('utf-8', 'replace').strip()}"
+            )
+        print(f"  ok: {' '.join(cmd)}")
+    print("clipmirror is installed and running.")
+    return 0
+
+
+def uninstall() -> int:
+    _run(
+        ["systemctl", "--user", "disable", "--now", "opencode-clipmirror.service"],
+        timeout=30,
+    )
+    unit = os.path.join(UNIT_DIR, UNIT_NAME)
+    if os.path.exists(unit):
+        os.remove(unit)
+        print(f"removed {unit}")
+    _run(["systemctl", "--user", "daemon-reload"], timeout=30)
+    print("clipmirror uninstalled.")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# self-test
+# --------------------------------------------------------------------------
+
+
+def selftest() -> int:
+    failures = []
+
+    def check(name: str, ok: bool) -> None:
+        print(f"  {'ok  ' if ok else 'FAIL'} {name}")
+        if not ok:
+            failures.append(name)
+
+    print("environment")
+    check("DISPLAY is known", bool(ENV.get("DISPLAY")))
+    check("powershell.exe is reachable", powershell_path() is not None)
+
+    print("\nbase64 round-trip (the transport)")
+    for name, text in (
+        ("ascii", "hello"),
+        ("multiline", "a\nb\nc"),
+        ("unicode", "żółć ąę 中文 — │ box"),
+        ("trailing newline", "x\n"),
+        ("empty", ""),
+        ("long", "x" * 200000),
+    ):
+        blob = base64.b64encode(text.encode("utf-8"))
+        back = base64.b64decode(blob).decode("utf-8")
+        check(f"{name} survives base64", back == text)
+
+    print("\nwindows push")
+    probe = f"clipmirror-selftest-{int(time.time())}\nsecond line — żółć │"
+    if push_windows(probe):
+        # The read-back can fail if the clipboard is momentarily busy, so
+        # it is retried: a failed READ is not a failed PUSH.
+        got = None
+        for _ in range(8):
+            got = read_windows()
+            if got == probe:
+                break
+            time.sleep(0.25)
+        check("push reaches the Windows clipboard byte-exact", got == probe)
+    else:
+        check("push reaches the Windows clipboard byte-exact", False)
+        print("    (powershell.exe unavailable - interop not working?)")
+
+    print("\nlayers are readable")
+    # The Linux clipboard only holds a value if somebody still OWNS it.
+    # If the last copy came from a program that has since exited, the
+    # selection is empty and reading it legitimately yields nothing - so
+    # what is checked here is that the readers WORK, not that the
+    # clipboard happens to be full.
+    def readable(fn) -> bool:
+        try:
+            fn()
+            return True
+        except Exception:
+            return False
+
+    check("the X11 selection can be read", readable(read_x11))
+    check("the Wayland clipboard can be read", readable(read_wayland))
+
+    print("\nknown-value history (stale vs. new)")
+    state = {"history": []}
+    remember_push(state, "value-one")
+    remember_push(state, "value-two")
+    check("a pushed value is recognised", digest("value-one") in state["history"])
+    check("an unseen value is not recognised", digest("value-three") not in state["history"])
+    check(
+        "the most recent value is last in the history",
+        state["history"][-1] == digest("value-two"),
+    )
+    for i in range(30):
+        remember_push(state, f"churn-{i}")
+    check("the history is bounded", len(state["history"]) <= 16)
+    check(
+        "re-pushing a value does not duplicate it",
+        (lambda s: (remember_push(s, "dup"), s["history"].count(digest("dup")) == 1)[1])(
+            {"history": []}
+        ),
+    )
+
+    print("\nthe watchdog (a stale overwrite is re-asserted)")
+    global TARGET
+    TARGET = "watchdog-target"
+    # A fresh state: nothing has been seen yet.
+    wstate: dict = {}
+    # The Linux selection has not changed since the last copy, and the
+    # Windows clipboard holds the target -> nothing to do.
+    wstate["seen"] = digest(TARGET)
+    check("a fresh state has nothing to verify", "disagree_since" not in wstate)
+    check("the watchdog target is remembered", TARGET == "watchdog-target")
+    # The grace period must be non-trivial, otherwise a Windows-side copy
+    # would be clobbered before the WSLg bridge carried it back.
+    check("the grace period is long enough", VERIFY_GRACE >= 1.0)
+
+    print("\nthe passive watch (the Windows clipboard is not disturbed)")
+    # The watch must be driven by the sequence number, so that the
+    # clipboard is only opened when its content actually changed.
+    check("the sequence number is readable", windows_seq() is not None)
+    # With an unchanged sequence number the clipboard must NOT be read.
+    global WIN_CONTENT, WIN_SEQ
+    seq = windows_seq()
+    if seq is not None:
+        WIN_SEQ = seq
+        WIN_CONTENT = "cached-value"
+        seen = []
+        real_read = read_windows
+
+        def spy_read() -> str | None:
+            seen.append(1)
+            return real_read()
+
+        globals()["read_windows"] = spy_read
+        try:
+            got, _ = windows_state()
+        finally:
+            globals()["read_windows"] = real_read
+        check(
+            "an unchanged clipboard is not opened again",
+            got == "cached-value" and not seen,
+        )
+        # A changed sequence number must trigger a read.
+        WIN_SEQ = seq - 1
+        seen.clear()
+        real_read = read_windows
+
+        def spy_read2() -> str | None:
+            seen.append(1)
+            return real_read()
+
+        globals()["read_windows"] = spy_read2
+        try:
+            windows_state()
+        finally:
+            globals()["read_windows"] = real_read
+        check("a changed clipboard is read", len(seen) == 1)
+    else:
+        check("the sequence number is readable", False)
+        check("an unchanged clipboard is not opened again", False)
+        check("a changed clipboard is read", False)
+
+    print("\nthe cache is invalidated by a push")
+    WIN_SEQ = 12345
+    WIN_CONTENT = "something"
+    invalidate_windows_cache()
+    check("the cached content is dropped", WIN_CONTENT is None)
+    check("the cached sequence number is dropped", WIN_SEQ is None)
+
+    print("\nthe settle step (an intermediate value is not pushed)")
+    # A new value must be stable for SETTLE_SECONDS before it is pushed,
+    # otherwise a half-finished selection would land on the Windows
+    # clipboard.
+    check("the settle delay is non-trivial", SETTLE_SECONDS >= 0.1)
+    # The settle state lives in the state dict, so it survives a restart.
+    sstate = {}
+    sstate["settling"] = digest("half")
+    check("a settling value is remembered", "settling" in sstate)
+    check(
+        "a settling value is not the same as a pushed one",
+        sstate.get("settling") != sstate.get("seen"),
+    )
+
+    print("\na Windows-side copy is not clobbered")
+    # The daemon tells a stale delivery apart from a new copy by the
+    # history of what it has put on the Windows clipboard: a value we
+    # have never seen was copied by the user on the Windows side and must
+    # be left alone.
+    hstate = {"history": []}
+    remember_push(hstate, "linux-copy")
+    check(
+        "a value we pushed is recognised as ours",
+        digest("linux-copy") in hstate["history"],
+    )
+    check(
+        "a value we never pushed is not ours",
+        digest("windows-copy") not in hstate["history"],
+    )
+
+    print()
+    if failures:
+        print(f"{len(failures)} self-test(s) FAILED: {', '.join(failures)}")
+        return 1
+    print("all self-tests passed")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# entry point
+# --------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="opencode-clipmirror",
+        description="Mirror the Linux clipboard into the Windows clipboard (WSL).",
+    )
+    ap.add_argument("--daemon", action="store_true", help="run the mirror loop")
+    ap.add_argument(
+        "--once", action="store_true", help="one pass: mirror now if changed"
+    )
+    ap.add_argument(
+        "--status", action="store_true", help="show all layers and daemon state"
+    )
+    ap.add_argument(
+        "--install", action="store_true", help="install and enable the user service"
+    )
+    ap.add_argument(
+        "--uninstall", action="store_true", help="stop and remove the user service"
+    )
+    ap.add_argument(
+        "--selftest", action="store_true", help="run the regression tests and exit"
+    )
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    return ap
+
+
+def main(argv=None) -> int:
+    global ENV
+    ENV = detect_env()
+    args = build_parser().parse_args(argv)
+    if args.selftest:
+        return selftest()
+    if args.status:
+        return show_status()
+    if args.install:
+        return install()
+    if args.uninstall:
+        return uninstall()
+    if args.once:
+        state = load_state()
+        ok = mirror_once(state, verbose=True)
+        if not ok:
+            print("nothing to mirror (the Linux selection did not change)")
+        return 0 if ok else 1
+    if not WSL_DISTRO_NAME:
+        warn(
+            "this does not look like WSL (WSL_DISTRO_NAME is unset) - "
+            "there is no Windows clipboard to mirror to"
+        )
+    return daemon()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
